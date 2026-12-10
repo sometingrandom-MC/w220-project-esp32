@@ -19,7 +19,7 @@
 // Sleep Configuration
 #define AWAKE_DURATION_SECONDS 2
 #define SLEEP_DURATION_SECONDS 10
-#define DISABLE_DEEP_SLEEP false // Debug option to disable sleep on the ESP32, for running on 5V
+#define DISABLE_DEEP_SLEEP true // Debug option to disable sleep on the ESP32, for running on 5V
 
 // CAN Configuration
 #define CAN_WRITE_ENABLED false

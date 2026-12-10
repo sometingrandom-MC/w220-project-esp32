@@ -12,7 +12,7 @@ void canBegin() {
   pinMode(CAN_STB_PIN, OUTPUT);
   pinMode(CAN_EN_PIN, OUTPUT);
   digitalWrite(CAN_STB_PIN, HIGH);
-  digitalWrite(CAN_EN_PIN, LOW);
+  digitalWrite(CAN_EN_PIN, HIGH);
   pinMode(CAN_ERR_PIN, INPUT);
 
   // Pins + listen-only mode in the ESP32's CAN controller
