@@ -3,27 +3,8 @@
 #include <BLEServer.h>
 #include <cstdint>
 #include <esp_sleep.h>
-
-// ESP32 Configuration
-#define RELAY_PIN 18
-#define BATTERY_VOLTAGE_PIN 3
-
-// Bluetooth UUID Configuration
-#define BLE_NAME "Mercedes-Benz S430"
-#define SERVICE_UUID "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
-#define AUTOMATIC_INVERTER_MODE_CHARACTERISTIC_UUID "beb5483e-36e1-4688-b7f5-ea07361b26a8"
-#define BATTERY_VOLTAGE_CHARACTERISTIC_UUID "0859e192-00ba-4690-bb66-94d2d132a255"
-#define INVERTER_STATE_CHARACTERISTIC_UUID "83a4e976-f0ac-49b7-8212-27724af75ab6"
-
-// Voltage Thresholds
-#define INVERTER_ON_THRESHOLD 13.3
-#define INVERTER_OFF_THRESHOLD 13
-#define INVERTER_EMERGENCY_THRESHOLD 12.2
-#define DEBUG_MODE false // Emergency threshold bypass
-
-// Sleep Configuration
-#define AWAKE_DURATION_SECONDS 2
-#define SLEEP_DURATION_SECONDS 10
+#include <config.h>
+#include "can_bus.h"
 
 bool deviceConnected = false;
 bool oldDeviceConnected = false;
@@ -158,6 +139,7 @@ void setup() {
 
   // Use the class to handle hardware initialization
   car.begin();
+  canBegin();
 
   // Bluetooth Initialization
   BLEDevice::init(BLE_NAME);
@@ -206,6 +188,7 @@ void bleUpdateStates() {
 }
 
 void loop() {
+    canPoll();
   // Handle BLE disconnect safely
     if (!deviceConnected && oldDeviceConnected) {
         delay(500); // Give the Bluetooth stack time to clean up
@@ -233,6 +216,8 @@ void loop() {
     } else if (incomingByte == '2') {
         car.setAutomaticState(true);
         bleUpdateStates();
+    } else if (incomingByte == 'c') {
+        canToggleDump();
     }
   }
 
@@ -268,7 +253,7 @@ void loop() {
     }
 
     // Initiates deep sleep if voltage is low, not connected, inverter is off, and AWAKE_DURATION_SECONDS have passed
-    if (currentVoltage < INVERTER_OFF_THRESHOLD && !deviceConnected && millis() > (AWAKE_DURATION_SECONDS * 1000) && !car.getInverterState()) {
+    if (currentVoltage < INVERTER_OFF_THRESHOLD && !deviceConnected && millis() > (AWAKE_DURATION_SECONDS * 1000) && !car.getInverterState() && !DISABLE_DEEP_SLEEP) {
         Serial.printf("Voltage below threshold and no BLE connection. Sleeping for %d seconds...\n", SLEEP_DURATION_SECONDS);
         esp_sleep_enable_timer_wakeup(SLEEP_DURATION_SECONDS * 1000000ULL);
         esp_deep_sleep_start();
