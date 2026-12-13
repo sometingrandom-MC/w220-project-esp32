@@ -23,6 +23,11 @@ void canSetSendStatusHandler(void (*handler)(const char *text));  // gets "DONE 
 // Repeat every ~100 ms while held; the seat stops if calls stop for CAN_HOLD_TIMEOUT_MS.
 const char *canSeatMove(uint8_t seat, uint8_t dir);
 
+// Press-and-hold windows, like turning the key in the driver's door lock (0x041, works with the car off).
+// window 0 = driver, 1 = passenger, 2 = rear (0x40), 3 = rear (0x80), 4 = all four; dir 0 = stop, 1 = down, 2 = up.
+// Same rules as canSeatMove: repeat every ~100 ms while held; a seat and a window can't move at the same time.
+const char *canWindowMove(uint8_t window, uint8_t dir);
+
 // A short press of one button on the 0x006 switch panel (a copy of the live 0x006 with that button's bit changed)
 enum PanelButton {
   PANEL_LOCK = 1, PANEL_UNLOCK, PANEL_SUNSHADE_UP, PANEL_SUNSHADE_DOWN, PANEL_HEADRESTS,

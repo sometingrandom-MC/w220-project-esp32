@@ -283,7 +283,7 @@ static bool dashStatusActive = false;  // true while a dash text runs: its resul
 void canSetSendStatusHandler(void (*handler)(const char *text)) { sendStatusHandler = handler; }
 void canSetDashStatusHandler(void (*handler)(const char *text)) { dashStatusHandler = handler; }
 
-// Press-and-hold (seat movement). The BLE task writes these, canSendStep reads them.
+// Press-and-hold (seat movement, windows). The BLE task writes these, canSendStep reads them.
 // The app repeats its write while the finger is down; if the writes stop for
 // CAN_HOLD_TIMEOUT_MS (finger up, phone gone, app crashed), the seat stops.
 static portMUX_TYPE holdLock = portMUX_INITIALIZER_UNLOCKED;
@@ -449,6 +449,20 @@ const char *canSeatMove(uint8_t seat, uint8_t dir) {
   portENTER_CRITICAL(&holdLock);
   holdReqId = seat == 0 ? 0x210 : 0x211;
   holdReqBits = dirBits[dir];
+  holdReqTime = millis();
+  portEXIT_CRITICAL(&holdLock);
+  return dir == 0 ? "STOP" : "OK";
+}
+
+// Called from the BLE task, see can_bus.h. 0x041 byte 0 = direction bit (01 down, 02 up) + one bit per window.
+const char *canWindowMove(uint8_t window, uint8_t dir) {
+  if (!CAN_WRITE_ENABLED) return "ERR sending disabled (CAN_WRITE_ENABLED)";
+  static const uint8_t windowBits[] = {0x10, 0x20, 0x40, 0x80, 0xF0};
+  if (window > 4) return "ERR window must be 0-4";
+  if (dir > 2) return "ERR dir must be 0, 1 or 2";
+  portENTER_CRITICAL(&holdLock);
+  holdReqId = 0x041;
+  holdReqBits = dir == 0 ? 0 : (windowBits[window] | dir);
   holdReqTime = millis();
   portEXIT_CRITICAL(&holdLock);
   return dir == 0 ? "STOP" : "OK";
@@ -878,17 +892,21 @@ static void canSendStep() {
       releaseNext = 0;
       sendState = SEND_RELEASING;
     } else if ((long)(now - sendNextAt) >= 0) {
-      uint8_t d[3] = {(uint8_t)(holdToggle | holdBits), 0x00, 0x00};
-      sendFrame(holdId, d, 3);
-      holdToggle ^= 0x80;
+      if (holdId == 0x041) {  // window: just the bits, no toggle
+        sendFrame(holdId, &holdBits, 1);
+      } else {
+        uint8_t d[3] = {(uint8_t)(holdToggle | holdBits), 0x00, 0x00};
+        sendFrame(holdId, d, 3);
+        holdToggle ^= 0x80;
+      }
       sendNextAt = now + CAN_SEND_GAP_MS;
     }
   }
 
-  // "Button released": two frames with no direction bits, like the real switch (80 00 00, 00 00 00)
+  // "Button released": two frames with no direction bits, like the real switch (seat: 80 00 00, 00 00 00; window: 00, 00)
   if (sendState == SEND_RELEASING && (long)(now - sendNextAt) >= 0) {
-    uint8_t d[3] = {(uint8_t)(releaseNext == 0 ? 0x80 : 0x00), 0x00, 0x00};
-    sendFrame(holdId, d, 3);
+    uint8_t d[3] = {(uint8_t)(releaseNext == 0 && holdId != 0x041 ? 0x80 : 0x00), 0x00, 0x00};
+    sendFrame(holdId, d, holdId == 0x041 ? 1 : 3);
     sendNextAt = now + CAN_SEND_GAP_MS;
     if (++releaseNext >= 2) {
       sendNextAt = now + CAN_SEND_HOLD_MS;

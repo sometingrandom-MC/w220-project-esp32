@@ -31,7 +31,7 @@ class ServerCallbacks: public BLEServerCallbacks {
       Serial.println("Client disconnected.");
       deviceConnected = false;
       canSetSniffId(CAN_SNIFF_OFF);  // stop sniffing when the phone leaves
-      canSeatMove(0, 0);             // stop any seat movement right away
+      canSeatMove(0, 0);             // stop any seat or window movement right away
     }
 };
 
@@ -109,6 +109,16 @@ class CanSeatMoveCallbacks: public BLECharacteristicCallbacks {
     }
 };
 
+// Press-and-hold windows: same as the seats, the app writes [window, dir] every ~100 ms while held
+class CanWindowMoveCallbacks: public BLECharacteristicCallbacks {
+    void onWrite(BLECharacteristic *pCharacteristic) {
+      String value = pCharacteristic->getValue();
+      if (value.length() < 2) return;
+      const char *status = canWindowMove((uint8_t)value[0], (uint8_t)value[1]);
+      if (status[0] == 'E') Serial.printf("Window move: %s\n", status);
+    }
+};
+
 void bleSendCanSendStatus(const char *text);
 
 // Dash text test: the app writes "62/110100000000/HELLO" (address / format bytes / text), see canDashText.
@@ -159,6 +169,7 @@ BLECharacteristic *pCanSniffFilterChar;
 BLECharacteristic *pCanSniffFramesChar;
 BLECharacteristic *pCanSendChar;
 BLECharacteristic *pCanSeatMoveChar;
+BLECharacteristic *pCanWindowMoveChar;
 BLECharacteristic *pCanLockCommandChar;
 BLECharacteristic *pCanLightsChar;
 BLECharacteristic *pCanInteriorLightsChar;
@@ -299,6 +310,11 @@ void setup() {
       BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR
   );
   pCanSeatMoveChar->setCallbacks(new CanSeatMoveCallbacks());
+  pCanWindowMoveChar = pService->createCharacteristic(
+      CAN_WINDOW_MOVE_CHARACTERISTIC_UUID,
+      BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR
+  );
+  pCanWindowMoveChar->setCallbacks(new CanWindowMoveCallbacks());
   pCanLockCommandChar = pService->createCharacteristic(
       CAN_LOCK_COMMAND_CHARACTERISTIC_UUID,
       BLECharacteristic::PROPERTY_WRITE

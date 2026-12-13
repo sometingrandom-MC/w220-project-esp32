@@ -23,6 +23,7 @@
 #define CAN_SNIFF_FILTER_CHARACTERISTIC_UUID "388a04a5-edf3-4c7e-b44e-f242503e66d3"
 #define CAN_SEND_CHARACTERISTIC_UUID "6d8085d1-e6eb-46ea-b089-692921cc526c" // write "210#800020,000020,800020,000000" or "210#810000/010000*12,800000,000000"; read/notify gives the result
 #define CAN_SEAT_MOVE_CHARACTERISTIC_UUID "713eb030-29d1-4252-a6fe-a7a1d8fe55f9" // write 2 bytes [seat 0 driver / 1 passenger, dir 0 stop / 1 forward / 2 backward] every 100 ms while held
+#define CAN_WINDOW_MOVE_CHARACTERISTIC_UUID "729cbc1b-0c13-4dbc-8bf8-7a87f893234a" // write 2 bytes [window 0 driver / 1 passenger / 2 rear / 3 other rear / 4 all, dir 0 stop / 1 down / 2 up] every 100 ms while held
 #define CAN_LOCK_COMMAND_CHARACTERISTIC_UUID "460a23e8-f522-4dc6-a2f8-73d575f7ce0e" // write 1 byte, a button on the 0x006 panel: 1 lock, 2 unlock, 3 sunshade up, 4 sunshade down, 5 rear headrests, 6 Airmatic raise, 7 Airmatic lower, 8 damping firmer, 9 damping softer; 10 flash turn signals once, 11 flash 3 times
 #define CAN_LIGHTS_CHARACTERISTIC_UUID "091fae6f-0690-4ad3-9aae-911102b05652" // 1 byte, light switch 0x028: 0x04 side lamps, 0x08 low beam, 0x10 front fog, 0x20 rear fog; 0xFF = no data yet
 #define CAN_INTERIOR_LIGHTS_CHARACTERISTIC_UUID "1f6bd9e8-5509-4b5b-86f0-34934fe1bb04" // 1 byte, 0x014: 0x10 front, 0x20 rear, 0x40 reading lamp, 0x01 auto off; 0xFF = no data yet
