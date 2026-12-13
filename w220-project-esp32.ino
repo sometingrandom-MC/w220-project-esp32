@@ -4,78 +4,15 @@
 #include <cstdint>
 #include <esp_sleep.h>
 #include <config.h>
-#include "can_bus.h"
+#include <can_bus.h>
+#include <dash_menu.h>
+#include <car.h>
+#include <power.h>
 
 bool deviceConnected = false;
 bool oldDeviceConnected = false;
 
-// Class that represents the physical vehicle and all of its systems
-class Car {
-  private:
-    int _batteryAdcInput;
-    int _inverterRelayOutput;
-    bool _inverterState = false;
-    bool _inverterAutomaticState = true;
 
-  public:
-    Car(int batteryInput, int inverterOutput) {
-      _batteryAdcInput = batteryInput;
-      _inverterRelayOutput = inverterOutput;
-    }
-
-    // Initialize pins and default states
-    void begin() {
-      pinMode(_inverterRelayOutput, OUTPUT);
-      digitalWrite(_inverterRelayOutput, LOW); // Start OFF (Active-High)
-    }
-
-    // Controls the relay state
-    void setInverterState(bool turnOn) {
-      if (turnOn) {
-        Serial.println("System -> Inverter: ON");
-        _inverterState = true;
-        digitalWrite(_inverterRelayOutput, HIGH);
-      } else {
-        Serial.println("System -> Inverter: OFF");
-        _inverterState = false;
-        digitalWrite(_inverterRelayOutput, LOW);
-      }
-    }
-
-    bool getInverterState() {
-        return _inverterState;
-    }
-
-    // Controls if automatic mode (for the inverter) is turned on
-    void setAutomaticState(bool enable) {
-        if (enable) {
-            Serial.println("System -> Automatic Inverter Control: ON");
-        } else {
-            Serial.println("System -> Automatic Inverter Control: OFF");
-        }
-        _inverterAutomaticState = enable;
-    }
-
-    bool getAutomaticState() {
-        return _inverterAutomaticState;
-    }
-
-    // Reads the battery voltage from the ADC pin and does proper conversions.
-    float getBatteryVoltage() {
-      int rawValue = analogRead(_batteryAdcInput);
-
-      // 12-bit ADC conversion. Converts to 12v
-      float voltage = (rawValue / 4095.0) * 3.3 * 5;
-
-      //Prints data to serial for debugging
-      Serial.print("Battery Input -> Raw: ");
-      Serial.print(rawValue);
-      Serial.print(" | Voltage: ");
-      Serial.println(voltage);
-
-      return voltage;
-    }
-};
 
 // Instantiate with both pins
 Car car(BATTERY_VOLTAGE_PIN, RELAY_PIN);
@@ -93,6 +30,8 @@ class ServerCallbacks: public BLEServerCallbacks {
     void onDisconnect(BLEServer* pServer) {
       Serial.println("Client disconnected.");
       deviceConnected = false;
+      canSetSniffId(CAN_SNIFF_OFF);  // stop sniffing when the phone leaves
+      canSeatMove(0, 0);             // stop any seat movement right away
     }
 };
 
@@ -128,11 +67,124 @@ class InverterAutomaticCallbacks: public BLECharacteristicCallbacks {
     }
 };
 
+// Sets the CAN sniffer filter: "304" (an ID in hex), "ALL" or "OFF"
+class CanSniffFilterCallbacks: public BLECharacteristicCallbacks {
+    void onWrite(BLECharacteristic *pCharacteristic) {
+      String value = pCharacteristic->getValue();
+      value.trim();
+      value.toUpperCase();
+      if (value == "ALL") {
+        canSetSniffId(CAN_SNIFF_ALL);
+      } else if (value == "OFF" || value.length() == 0) {
+        canSetSniffId(CAN_SNIFF_OFF);
+      } else {
+        canSetSniffId(strtoul(value.c_str(), nullptr, 16));
+      }
+      Serial.println("CAN sniffer -> " + value);
+    }
+};
+
+// Sends CAN frames when the phone writes e.g. "210#800020,000020,800020,000000"
+class CanSendCallbacks: public BLECharacteristicCallbacks {
+    void onWrite(BLECharacteristic *pCharacteristic) {
+      String value = pCharacteristic->getValue();
+      value.trim();
+      value.toUpperCase();
+      Serial.println("CAN send request -> " + value);
+      const char *status = canRequestSend(value.c_str());
+      Serial.printf("CAN send: %s\n", status);
+      pCharacteristic->setValue(status);
+      pCharacteristic->notify();
+    }
+};
+
+// Press-and-hold seat movement: the app writes [seat, dir] every ~100 ms while the button is held,
+// and [seat, 0] when it's let go. If the writes stop, the board stops the seat by itself.
+class CanSeatMoveCallbacks: public BLECharacteristicCallbacks {
+    void onWrite(BLECharacteristic *pCharacteristic) {
+      String value = pCharacteristic->getValue();
+      if (value.length() < 2) return;
+      const char *status = canSeatMove((uint8_t)value[0], (uint8_t)value[1]);
+      if (status[0] == 'E') Serial.printf("Seat move: %s\n", status);  // only errors, writes come every 100 ms
+    }
+};
+
+void bleSendCanSendStatus(const char *text);
+
+// Dash text test: the app writes "62/110100000000/HELLO" (address / format bytes / text), see canDashText.
+// Not trimmed or upper-cased, so spaces and lower case reach the dash as typed.
+class CanDashTextCallbacks: public BLECharacteristicCallbacks {
+    void onWrite(BLECharacteristic *pCharacteristic) {
+      String value = pCharacteristic->getValue();
+      Serial.println("CAN dash text -> " + value);
+      const char *status = canDashText(value.c_str());
+      Serial.printf("CAN dash text: %s\n", status);
+      pCharacteristic->setValue(status);
+      pCharacteristic->notify();
+    }
+};
+
+// One button on the 0x006 switch panel: the app writes 1 byte (PanelButton in can_bus.h):
+// 1 lock, 2 unlock, 3 sunshade up, 4 sunshade down, 5 rear headrests,
+// 6 Airmatic raise, 7 Airmatic lower, 8 damping firmer, 9 damping softer,
+// 10 flash turn signals once, 11 flash 3 times (0x005, not while the engine runs)
+class CanLockCommandCallbacks: public BLECharacteristicCallbacks {
+    void onWrite(BLECharacteristic *pCharacteristic) {
+      String value = pCharacteristic->getValue();
+      if (value.length() < 1) return;
+      uint8_t cmd = (uint8_t)value[0];
+      const char *status;
+      if (cmd == 10) status = canFlashSignals(1);
+      else if (cmd == 11) status = canFlashSignals(3);
+      else status = canPanelButton(cmd);
+      Serial.printf("Panel button %u: %s\n", cmd, status);
+      if (status[0] == 'E') bleSendCanSendStatus(status);  // errors on the send characteristic, like the rest
+    }
+};
+
 // Initializes the BLE Characteristics
 BLECharacteristic *pVoltageChar;
 BLECharacteristic *pInverterState;
 BLECharacteristic *pAutomaticInverterMode;
+BLECharacteristic *pCanVoltageChar;
+BLECharacteristic *pCanRPMChar;
+BLECharacteristic *pCanKeyPositionChar;
+BLECharacteristic *pCanKeyInsertedChar;
+BLECharacteristic *pCanEngineRunningChar;
+BLECharacteristic *pCanDriverDoorOpenChar;
+BLECharacteristic *pCanDoorsChar;
+BLECharacteristic *pCanSeatHeatChar;
+BLECharacteristic *pCanLocksChar;
+BLECharacteristic *pCanSniffFilterChar;
+BLECharacteristic *pCanSniffFramesChar;
+BLECharacteristic *pCanSendChar;
+BLECharacteristic *pCanSeatMoveChar;
+BLECharacteristic *pCanLockCommandChar;
+BLECharacteristic *pCanLightsChar;
+BLECharacteristic *pCanInteriorLightsChar;
+BLECharacteristic *pCanAirmaticChar;
+BLECharacteristic *pCanCoolantChar;
+BLECharacteristic *pCanDashTextChar;
 BLEServer *pServer;
+
+// Called by the CAN sniffer with each changed frame, e.g. "304#80000000"
+void bleSendSniffedFrame(const char *text) {
+  if (!deviceConnected) return;
+  pCanSniffFramesChar->setValue(text);
+  pCanSniffFramesChar->notify();
+}
+
+// Called by the dash text sender with its results, e.g. "ACK B3 ok"
+void bleSendCanDashStatus(const char *text) {
+  pCanDashTextChar->setValue(text);
+  if (deviceConnected) pCanDashTextChar->notify();
+}
+
+// Called by the CAN sender with the result, e.g. "DONE ok 4 fail 0 err 0"
+void bleSendCanSendStatus(const char *text) {
+  pCanSendChar->setValue(text);
+  if (deviceConnected) pCanSendChar->notify();
+}
 
 void setup() {
   Serial.begin(115200);
@@ -162,6 +214,95 @@ void setup() {
       BATTERY_VOLTAGE_CHARACTERISTIC_UUID,
       BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
   );
+  pCanVoltageChar = pService->createCharacteristic(
+      CAN_BATTERY_VOLTAGE_CHARACTERISTIC_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
+  );
+  pCanRPMChar = pService->createCharacteristic(
+      CAN_RPM_CHARACTERISTIC_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
+  );
+  pCanKeyPositionChar = pService->createCharacteristic(
+      CAN_KEY_POSITION_CHARACTERISTIC_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
+  );
+  pCanKeyInsertedChar = pService->createCharacteristic(
+      CAN_KEY_INSERTED_CHARACTERISTIC_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
+  );
+  pCanEngineRunningChar = pService->createCharacteristic(
+      CAN_ENGINE_RUNNING_CHARACTERISTIC_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
+  );
+  pCanDriverDoorOpenChar = pService->createCharacteristic(
+      CAN_DRIVER_DOOR_OPEN_CHARACTERISTIC_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
+  );
+
+  pCanDoorsChar = pService->createCharacteristic(
+      CAN_DOORS_CHARACTERISTIC_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
+  );
+  pCanSeatHeatChar = pService->createCharacteristic(
+      CAN_SEAT_HEAT_CHARACTERISTIC_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
+  );
+  pCanLocksChar = pService->createCharacteristic(
+      CAN_LOCKS_CHARACTERISTIC_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
+  );
+  pCanLightsChar = pService->createCharacteristic(
+      CAN_LIGHTS_CHARACTERISTIC_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
+  );
+  pCanInteriorLightsChar = pService->createCharacteristic(
+      CAN_INTERIOR_LIGHTS_CHARACTERISTIC_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
+  );
+  pCanAirmaticChar = pService->createCharacteristic(
+      CAN_AIRMATIC_CHARACTERISTIC_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
+  );
+  pCanCoolantChar = pService->createCharacteristic(
+      CAN_COOLANT_CHARACTERISTIC_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
+  );
+  pCanSniffFilterChar = pService->createCharacteristic(
+      CAN_SNIFF_FILTER_CHARACTERISTIC_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE
+  );
+  pCanSniffFilterChar->setValue("OFF");
+  pCanSniffFramesChar = pService->createCharacteristic(
+      CAN_SNIFF_FRAMES_CHARACTERISTIC_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
+  );
+  pCanSniffFilterChar->setCallbacks(new CanSniffFilterCallbacks());
+  pCanSendChar = pService->createCharacteristic(
+      CAN_SEND_CHARACTERISTIC_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_NOTIFY
+  );
+  pCanSendChar->setValue(CAN_WRITE_ENABLED ? "IDLE" : "DISABLED");
+  pCanSendChar->setCallbacks(new CanSendCallbacks());
+  canSetSendStatusHandler(bleSendCanSendStatus);
+  pCanSeatMoveChar = pService->createCharacteristic(
+      CAN_SEAT_MOVE_CHARACTERISTIC_UUID,
+      BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR
+  );
+  pCanSeatMoveChar->setCallbacks(new CanSeatMoveCallbacks());
+  pCanLockCommandChar = pService->createCharacteristic(
+      CAN_LOCK_COMMAND_CHARACTERISTIC_UUID,
+      BLECharacteristic::PROPERTY_WRITE
+  );
+  pCanLockCommandChar->setCallbacks(new CanLockCommandCallbacks());
+  pCanDashTextChar = pService->createCharacteristic(
+      CAN_DASH_TEXT_CHARACTERISTIC_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_NOTIFY
+  );
+  pCanDashTextChar->setValue(CAN_WRITE_ENABLED ? "IDLE" : "DISABLED");
+  pCanDashTextChar->setCallbacks(new CanDashTextCallbacks());
+  canSetDashStatusHandler(bleSendCanDashStatus);
+  dashMenuSetChangeHandler(bleUpdateStates);  // inverter changed from the dash: tell the app
+  canSetSniffHandler(bleSendSniffedFrame);
 
   pAutomaticInverterMode->setCallbacks(new InverterAutomaticCallbacks());
   pInverterState->setCallbacks(new InverterStateCallbacks());
@@ -185,10 +326,66 @@ void bleUpdateStates() {
     bool inverterAutomaticState = car.getAutomaticState();
     pAutomaticInverterMode->setValue((uint8_t*)&inverterAutomaticState, 1);
     pAutomaticInverterMode->notify();
+
+    //Sends CAN Battery Voltage State
+    pCanVoltageChar->setValue((uint8_t*)&car.canBatteryVoltage, sizeof(car.canBatteryVoltage));
+    pCanVoltageChar->notify();
+
+    //Sends CAN RPM State
+    pCanRPMChar->setValue((uint8_t*)&car.rpm, sizeof(car.rpm));
+    pCanRPMChar->notify();
+
+    //Sends CAN Key Position State (1 byte: 0=off, 1=accessory, 2=ignition, 3=cranking)
+    uint8_t keyPosition = (uint8_t)car.keyPosition;
+    pCanKeyPositionChar->setValue(&keyPosition, 1);
+    pCanKeyPositionChar->notify();
+
+    //Sends CAN Key Inserted State
+    pCanKeyInsertedChar->setValue((uint8_t*)&car.keyInserted, 1);
+    pCanKeyInsertedChar->notify();
+
+    //Sends CAN Engine Running State
+    pCanEngineRunningChar->setValue((uint8_t*)&car.engineRunning, 1);
+    pCanEngineRunningChar->notify();
+
+    //Sends CAN Driver Door Open State
+    pCanDriverDoorOpenChar->setValue((uint8_t*)&car.driverDoorOpen, 1);
+    pCanDriverDoorOpenChar->notify();
+
+    //Sends CAN Doors State (1 byte, one bit per door, several can be set)
+    pCanDoorsChar->setValue(&car.doors, 1);
+    pCanDoorsChar->notify();
+
+    //Sends CAN Seat Heat State (2 bytes: driver, passenger; 0 = off, 1 = min, 2 = max)
+    uint8_t seatHeat[2] = {car.driverSeatHeat, car.passengerSeatHeat};
+    pCanSeatHeatChar->setValue(seatHeat, 2);
+    pCanSeatHeatChar->notify();
+
+    //Sends CAN Lock State (1 byte, same bits as doors, 1 = unlocked, 0x80 = moving)
+    pCanLocksChar->setValue(&car.locks, 1);
+    pCanLocksChar->notify();
+
+    //Sends light switch (1 byte, LIGHT_* bits; 0xFF = no data yet)
+    pCanLightsChar->setValue(&car.lightSwitch, 1);
+    pCanLightsChar->notify();
+
+    //Sends interior lights (1 byte, INTERIOR_* bits; 0xFF = no data yet)
+    pCanInteriorLightsChar->setValue(&car.interiorLights, 1);
+    pCanInteriorLightsChar->notify();
+
+    //Sends Airmatic (2 bytes: damping 0 comfort / 1 sport 1 / 2 sport 2, level raw; 0xFF = unknown)
+    uint8_t airmatic[2] = {car.airmaticDamping, car.airmaticLevel};
+    pCanAirmaticChar->setValue(airmatic, 2);
+    pCanAirmaticChar->notify();
+
+    //Sends coolant temperature (1 byte signed, C; -128 = no data)
+    pCanCoolantChar->setValue((uint8_t*)&car.coolantTemp, 1);
+    pCanCoolantChar->notify();
 }
 
 void loop() {
     canPoll();
+    dashMenuLoop();  // our pages on the dash's nav page
   // Handle BLE disconnect safely
     if (!deviceConnected && oldDeviceConnected) {
         delay(500); // Give the Bluetooth stack time to clean up
@@ -252,11 +449,10 @@ void loop() {
         bleUpdateStates();
     }
 
-    // Initiates deep sleep if voltage is low, not connected, inverter is off, and AWAKE_DURATION_SECONDS have passed
-    if (currentVoltage < INVERTER_OFF_THRESHOLD && !deviceConnected && millis() > (AWAKE_DURATION_SECONDS * 1000) && !car.getInverterState() && !DISABLE_DEEP_SLEEP) {
-        Serial.printf("Voltage below threshold and no BLE connection. Sleeping for %d seconds...\n", SLEEP_DURATION_SECONDS);
-        esp_sleep_enable_timer_wakeup(SLEEP_DURATION_SECONDS * 1000000ULL);
-        esp_deep_sleep_start();
+    // Sleep when voltage is low, the car is asleep, no phone is connected and the inverter is off
+    if (currentVoltage < INVERTER_OFF_THRESHOLD && canBusAsleep() && !deviceConnected
+        && !car.getInverterState() && !DISABLE_DEEP_SLEEP) {
+        goToSleep();
     }
   }
 
