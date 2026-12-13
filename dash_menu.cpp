@@ -11,9 +11,9 @@
 // To add a page: add it to the enum, give it a case in buildPage (and in pageAction if it does something).
 // ===================================================================
 
-enum MenuPage { PAGE_BATTERY, PAGE_INVERTER, PAGE_SUNSHADE, PAGE_HEADRESTS, PAGE_COUNT };
+enum MenuPage { PAGE_SPEED, PAGE_RPM, PAGE_COOLANT, PAGE_BATTERY, PAGE_INVERTER, PAGE_SUNSHADE, PAGE_HEADRESTS, PAGE_COUNT };
 
-static int page = PAGE_BATTERY;
+static int page = PAGE_SPEED;
 static int sunshadeLast = 0;             // last sunshade command we sent: 0 none, 1 up, 2 down (its real position isn't on the bus)
 static uint8_t holdButton = 0;           // up or down pressed on the nav page, waiting to see if it's a tap or a hold
 static unsigned long holdStart = 0;
@@ -30,14 +30,11 @@ static bool bodyShown = false;
 static bool urgent = false;              // a button was pressed: redraw now, skip the update limit
 static unsigned long lastWrite = 0;
 static unsigned long lastFullRedraw = 0;
-static unsigned long redrawAt = 0;       // after a popup: redraw everything at this time (0 = none)
-static bool redrawing = false;           // a full redraw is under way (title and body)
 
 // The write in flight: only counted as shown once the cluster acks it
 static int pendingLine = 0;              // 0 = none, 1 = title, 2 = body
 static char pendingText[21];
 static unsigned long retryAt = 0;        // after a failed write: wait until then
-static bool bodyTurn = false;            // the title just failed: send the body before trying the title again
 
 // Door popup: takes over the menu while a door, the trunk or the hood is open
 static bool popupActive = false;
@@ -46,8 +43,11 @@ static uint8_t lastOpen = 0;             // what was open last loop, to spot som
 
 void dashMenuSetChangeHandler(void (*handler)()) { changeHandler = handler; }
 
-// Top line: name on the left, info on the right, 20 characters in total
+static void makeCentredTitle(char *out, const char *text);
+
+// Top line: name on the left, status on the right. No status = name centred.
 static void makeTitle(char *out, const char *name, const char *info) {
+  if (info[0] == 0) { makeCentredTitle(out, name); return; }
   snprintf(out, 21, "%-*s%s", 20 - (int)strlen(info), name, info);
 }
 
@@ -128,6 +128,22 @@ static void buildPage(char *title, char *body) {
       makeBody(body, sunshadeLast == 1 ? "UP" : sunshadeLast == 2 ? "DOWN" : "--");  // last command (real position isn't on the bus)
       break;
     }
+    case PAGE_SPEED:  // speed in mph, whole numbers (no action)
+      makeTitle(title, "SPEED", "");
+      snprintf(value, sizeof(value), "%d MPH", (int)(car.speedKmh * 0.621371f + 0.5f));
+      makeBody(body, value);
+      break;
+    case PAGE_RPM:  // engine speed, rounded to 50 so idle jitter doesn't rewrite it constantly (0 with the engine off)
+      makeTitle(title, "RPM", "");
+      snprintf(value, sizeof(value), "%d", (car.rpm + 25) / 50 * 50);
+      makeBody(body, value);
+      break;
+    case PAGE_COOLANT:  // coolant temperature in C (0x002 byte 4, "probably coolant")
+      makeTitle(title, "COOLANT TEMP", "");
+      if (car.coolantTemp == -128) snprintf(value, sizeof(value), "-- C");
+      else snprintf(value, sizeof(value), "%d C", car.coolantTemp);
+      makeBody(body, value);
+      break;
     case PAGE_HEADRESTS: {  // hold up or down = fold
       bool showResult = (long)(millis() - actionResultUntil) < 0;
       makeTitle(title, "REAR HEADRESTS", showResult ? actionResult : "HOLD");
@@ -177,7 +193,6 @@ static void handleButtons() {
   if (popupActive) {                           // any button closes the popup; the menu comes back where it was
     popupActive = false;
     holdButton = 0;
-    if (presses & (WHEEL_ANSWER | WHEEL_HANG_UP | WHEEL_VOICE)) redrawAt = millis() + DASH_MENU_POPUP_MS;
     urgent = true;
     return;
   }
@@ -188,7 +203,6 @@ static void handleButtons() {
     holdFired = false;
   }
   if (presses & WHEEL_HANG_UP) { page = 0; urgent = true; }
-  if (presses & (WHEEL_ANSWER | WHEEL_HANG_UP | WHEEL_VOICE)) redrawAt = millis() + DASH_MENU_POPUP_MS;  // in case the popup wiped it
 }
 
 // Follows a held up/down button: a hold runs the page's action once, a tap flips the page when let go
@@ -242,11 +256,10 @@ void dashMenuLoop() {
   if (pendingWrite()) return;  // wait for the cluster's answer to our last write
 
   // Things that may have replaced our text: the head unit writing the nav page (e.g. "OFF" at wake-up),
-  // a popup, or a lost message. Redraw everything then, and every DASH_MENU_REFRESH_MS anyway.
+  // a test text, or a lost message. Redraw everything then, and every DASH_MENU_REFRESH_MS anyway.
   bool redraw = canTakeHeadUnitNavWrite();
-  if (redrawAt != 0 && (long)(now - redrawAt) >= 0) { redraw = true; redrawAt = 0; }
   if (now - lastFullRedraw > DASH_MENU_REFRESH_MS) redraw = true;
-  if (redraw) { titleShown = bodyShown = false; urgent = true; redrawing = true; }
+  if (redraw) { titleShown = bodyShown = false; urgent = true; lastFullRedraw = now; }  // timer restarts now, so a redraw only starts once
 
   char title[21], body[11];
   buildPage(title, body);
@@ -254,21 +267,15 @@ void dashMenuLoop() {
   bool bodyChanged = !bodyShown || strcmp(body, shownBody) != 0;
   if (!titleChanged && !bodyChanged) { urgent = false; return; }
 
-  // Value updates (voltage etc.) at most every DASH_MENU_MIN_UPDATE_MS, slower while another dash page shows
-  if (!urgent) {
-    uint8_t dashPage = canDashPage();
-    unsigned long minGap = (dashPage != 0x03 && dashPage != 0xFF) ? DASH_MENU_HIDDEN_UPDATE_MS : DASH_MENU_MIN_UPDATE_MS;
-    if (now - lastWrite < minGap) return;
-  }
+  // Value updates (voltage etc.) at most every DASH_MENU_MIN_UPDATE_MS (speed page: faster); button presses go straight away
+  unsigned long minGap = ((page == PAGE_SPEED || page == PAGE_RPM) && !popupActive) ? DASH_MENU_SPEED_UPDATE_MS : DASH_MENU_MIN_UPDATE_MS;
+  if (!urgent && now - lastWrite < minGap) return;
   if (retryAt != 0 && (long)(now - retryAt) < 0) return;  // a write just failed: give the bus a moment
   retryAt = 0;
   if (!canDashReady()) return;  // something else is sending; try again next loop
 
-  // One message at a time: the title first, then the body once the title is acked.
-  // If the title failed, the body goes next anyway, so a title that keeps failing can't hold the body back.
-  bool sendTitle = titleChanged && !(bodyTurn && bodyChanged);
-  bodyTurn = false;
-  if (sendTitle) {
+  // One message at a time: the title first, then the body once the title is acked
+  if (titleChanged) {
     static const uint8_t titleCmd[] = {0x01};
     if (!canDashWrite(0x61, titleCmd, sizeof(titleCmd), title)) return;
     pendingLine = 1;
@@ -292,9 +299,7 @@ static bool pendingWrite() {
     else                  { strcpy(shownBody, pendingText);  bodyShown = true; }
   } else {                       // failed: leave it "not shown" so it's sent again shortly
     retryAt = millis() + DASH_MENU_RETRY_MS;
-    if (pendingLine == 1) bodyTurn = true;
   }
   pendingLine = 0;
-  if (redrawing && titleShown && bodyShown) { redrawing = false; lastFullRedraw = millis(); }
   return false;
 }

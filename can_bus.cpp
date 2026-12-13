@@ -94,7 +94,6 @@ static unsigned long last006Time = 0;
 
 // Dash text channel (head unit -> cluster on 0x328, cluster acks on 0x262), tracked for canDashText.
 // Pieces carry a sequence number 0-F that runs on across messages; the cluster's "Bn" ack = next one it wants.
-static volatile bool dashSeqKnown = false;   // false until we've seen a channel open (A0) or an ack (Bn)
 static volatile uint8_t dashNextSeq = 0;     // the number the cluster wants next
 static unsigned long dashLastAckTime = 0;    // when the last Bn arrived
 static uint8_t dashLastAck = 0;              // that Bn byte
@@ -102,13 +101,11 @@ static unsigned long dashHeadUnitTime = 0;   // when the head unit last sent a t
 static bool dashPieceIsFirst = true;         // the head unit's next piece starts a new message (its byte 1 = address)
 static volatile bool dashHeadUnitNavWrite = false;  // the nav page was written by someone else (head unit or a test text); the menu redraws over it
 
-// Dash page and steering-wheel buttons, from the cluster's 0x262 "AF 01 <page> <buttons>" frames
-static uint8_t dashPage = 0xFF;              // 01 audio, 03 nav, 05 other; 0xFF = not seen yet
+// Steering-wheel buttons, from the cluster's 0x262 "AF 01 <page> <buttons>" frames (presses and held),
+// because those say which dash page they were pressed on. (0x330, from the wheel itself, has the same bits but no page.)
 static uint8_t dashAfButtons = 0;            // buttons held in the last AF frame
 static uint8_t dashWheelPresses = 0;         // buttons newly pressed, not yet taken by canTakeWheelPresses
-static uint8_t dashWheelPressPage = 0xFF;    // the page those presses were made on
-static bool dashPopupPending = false;
-static uint8_t wheelHeld330 = 0;             // buttons held according to the steering-wheel module itself (0x330)        // answer/hang up/voice pressed: the next release frame's page is the popup's, not real
+static uint8_t dashWheelPressPage = 0xFF;    // the page those presses were made on: 01 audio, 03 nav, 05 other
 
 static void decodeFrame(const twai_message_t &msg) {
   const uint8_t *d = msg.data;        // shorter name for the data bytes
@@ -132,7 +129,11 @@ static void decodeFrame(const twai_message_t &msg) {
       }
       break;
 
-    case 0x002:  // Engine RPM (every 100 ms). All FF = engine off.
+    case 0x002:  // Speed + engine RPM (every 100 ms). All FF = engine off.
+      if (len >= 2) {
+        if (d[0] == 0xFF) car.speedKmh = 0;
+        else              car.speedKmh = ((d[0] << 8) | d[1]) / 16.0;  // 1/16 km/h steps: 0x01CF = 463 -> 28.9 km/h
+      }
       if (len >= 4) {
         if (d[2] == 0xFF) car.rpm = 0;
         else              car.rpm = (d[2] << 8) | d[3];  // two bytes -> one number
@@ -141,8 +142,18 @@ static void decodeFrame(const twai_message_t &msg) {
       if (len >= 5) car.coolantTemp = d[4] == 0xFF ? -128 : (int8_t)(d[4] - 40);  // probably coolant: 0x4D = 37 C
       break;
 
-    case 0x003:  // Airmatic status: byte 2 low digit = damping (active-low: F comfort, E sport 1, A sport 2),
+    case 0x003:  // Byte 1 = gear lever: 08 P, 87 R, 06 N, 05 D (README "Speed, gear selector and brake").
+                 // Byte 2 = Airmatic: low digit = damping (active-low: F comfort, E sport 1, A sport 2),
                  // high digit = level/state (7 at start, 6 after raise, 3 after lower; not fully known)
+      if (len >= 2) {
+        switch (d[1] & 0x0F) {
+          case 0x8: car.gear = 'P'; break;
+          case 0x7: car.gear = 'R'; break;
+          case 0x6: car.gear = 'N'; break;
+          case 0x5: car.gear = 'D'; break;
+          default:  car.gear = '?'; break;
+        }
+      }
       if (len >= 3) {
         uint8_t damp = d[2] & 0x0F;
         car.airmaticDamping = damp == 0x0F ? 0 : damp == 0x0E ? 1 : damp == 0x0A ? 2 : 0xFF;  // engine off reads 0x60
@@ -200,7 +211,7 @@ static void decodeFrame(const twai_message_t &msg) {
     case 0x328:  // Head unit -> cluster text (see README "0x328"): A0 = open channel (numbering restarts at 0),
                  // 2n / 1n = text pieces. Not decoded, only watched so our own text doesn't collide with it.
       if (len >= 1) {
-        if (d[0] == 0xA0) { dashNextSeq = 0; dashSeqKnown = true; }
+        if (d[0] == 0xA0) dashNextSeq = 0;
         uint8_t type = d[0] >> 4;
         if (type == 0x2 || type == 0x1) {
           dashHeadUnitTime = millis();
@@ -212,15 +223,11 @@ static void decodeFrame(const twai_message_t &msg) {
       }
       break;
 
-    case 0x330:  // Steering-wheel buttons: one bit per button while held, 00 on release (sent on change only)
-      if (len >= 1) wheelHeld330 = d[0];
-      break;
 
     case 0x262:  // Cluster -> head unit: Bn = "got it, next I want piece n";
                  // AF 01 <page> <buttons> = steering-wheel buttons with the page showing (README "0x330")
       if (len >= 1 && (d[0] >> 4) == 0xB) {
         dashNextSeq = d[0] & 0x0F;
-        dashSeqKnown = true;
         dashLastAck = d[0];
         dashLastAckTime = millis();
       }
@@ -230,12 +237,7 @@ static void decodeFrame(const twai_message_t &msg) {
         if (pressed) {
           dashWheelPresses |= pressed;
           dashWheelPressPage = d[2];
-          dashPage = d[2];
-          if (pressed & (WHEEL_ANSWER | WHEEL_HANG_UP | WHEEL_VOICE)) dashPopupPending = true;
-        } else if (d[3] == 0) {
-          if (dashPopupPending) dashPopupPending = false;  // "function not available" popup: shows 05 but goes back by itself
-          else dashPage = d[2];      // page button presses only show up here, in the release frames
-        }                            // (frames with a button still held repeat the press; their page may be the popup's)
+        }
       }
       break;
 
@@ -245,10 +247,14 @@ static void decodeFrame(const twai_message_t &msg) {
 
 // ===================================================================
 // SENDING: send a few frames on request (from BLE), with safety limits.
-// The controller stays listen-only, switches to normal mode just for the send,
-// and goes back to listen-only CAN_SEND_HOLD_MS after the last frame.
+// The controller starts listen-only and switches to normal mode for the first send.
+// It then stays in normal mode while the car's bus is awake (no driver restarts = no lost frames),
+// and goes back to listen-only when the bus goes quiet or the controller hits bus-off.
 // ===================================================================
 static bool canStartDriver(twai_mode_t mode);
+static void canReceiveAll();
+static bool normalMode = false;        // the controller is in normal mode (acks frames, can send)
+static uint32_t txFailedBase = 0, busErrBase = 0;  // driver counters at the start of a send, for "DONE ..."
 
 struct SendRequest {
   uint32_t id;
@@ -260,8 +266,8 @@ struct SendRequest {
 static SendRequest sendReq;                 // filled by the BLE task
 static volatile bool sendReqReady = false;  // true = sendReq waiting for canSendStep
 static SendRequest sendJob;                 // the send that is running
-// IDLE = listen-only. SENDING = a frame list. MOVING = a button held from the app.
-// RELEASING = sending the "button released" frames. LINGER = normal mode, about to go back to listen-only.
+// IDLE = nothing sending. SENDING = a frame list. MOVING = a button held from the app.
+// RELEASING = sending the "button released" frames. LINGER = short pause after a send (CAN_SEND_HOLD_MS), then IDLE.
 // LOCK_WAIT = in normal mode, waiting for the panel's next 0x006 so the copy goes in right after it.
 // SEND_WAKING = sending a short burst to wake a sleeping bus, then waiting for real traffic before the command runs.
 // DASH_ACK = our dash text went out, waiting for the cluster's Bn ack.
@@ -328,8 +334,6 @@ static unsigned long dashReqTime = 0;             // when it was queued (gives u
 static bool dashJob = false;                      // the running sendJob is dash text: wait for an ack afterwards
 static uint8_t dashWantAck = 0;                   // the Bn we expect back
 static unsigned long dashAckWaitStart = 0;
-static uint8_t dashFirstSeq = 0;                  // number of the job's first piece (for resending from a missed one)
-static int dashRetries = 0;                       // resends used for this message
 static bool dashFromMenu = false;                 // queued by the menu (canDashWrite): results only go to Serial
 static bool dashFromMenuRunning = false;
 static volatile int8_t dashMenuResult = 1;        // the menu's last write: 0 = still going, 1 = acked ok, -1 = failed
@@ -342,7 +346,7 @@ static unsigned long wakeStart = 0;
 static void sendStatus(const char *text) {
   Serial.printf("CAN send: %s\n", text);
   if (dashFromMenuRunning) {  // the menu's own writes: only problems go to the app, not every update
-    if (dashStatusHandler && (DASH_MENU_DEBUG || text[0] == 'E' || strstr(text, "resending") || strstr(text, "wanted"))) {
+    if (dashStatusHandler && (DASH_MENU_DEBUG || text[0] == 'E')) {
       char t[80];
       snprintf(t, sizeof(t), "MENU %s", text);
       dashStatusHandler(t);
@@ -581,7 +585,6 @@ bool canDashReady() {
       && (long)(millis() - dashTestUntil) >= 0;
 }
 
-uint8_t canDashPage() { return dashPage; }
 
 uint8_t canTakeWheelPresses(uint8_t *page) {
   uint8_t p = dashWheelPresses;
@@ -592,7 +595,7 @@ uint8_t canTakeWheelPresses(uint8_t *page) {
 
 // A button only counts as held while both the wheel module (0x330) and the cluster (0x262 AF) say so,
 // so one missed release frame can't make the menu think it's held forever
-uint8_t canWheelHeld() { return wheelHeld330 & dashAfButtons; }
+uint8_t canWheelHeld() { return dashAfButtons; }
 
 bool canTakeHeadUnitNavWrite() {
   bool w = dashHeadUnitNavWrite;
@@ -607,7 +610,6 @@ static void buildDashJob() {
   sendJob.id = 0x328;
   sendJob.count = 0;
   uint8_t seq = dashNextSeq;
-  dashFirstSeq = seq;
   uint8_t f[8] = {0};
   for (int i = 0; i < dashReqLen; i += 7) {
     bool last = i + 7 >= dashReqLen;
@@ -625,11 +627,15 @@ static void buildDashJob() {
 // Leaves listen-only mode. Never wakes a sleeping car.
 static bool enterNormalMode() {
   if (!car.canDataFresh()) { sendStatus("ERR bus asleep, nothing sent"); return false; }
-  if (!canStartDriver(TWAI_MODE_NORMAL)) {
+  if (!normalMode && !canStartDriver(TWAI_MODE_NORMAL)) {
     canStartDriver(TWAI_MODE_LISTEN_ONLY);
     sendStatus("ERR could not enter normal mode");
     return false;
   }
+  twai_status_info_t s;
+  twai_get_status_info(&s);
+  txFailedBase = s.tx_failed_count;
+  busErrBase = s.bus_error_count;
   sendOk = sendFailed = 0;
   return true;
 }
@@ -670,8 +676,7 @@ static void canSendStep() {
 
   if (sendState == SEND_WAKING) {
     if (car.canDataFresh()) {                 // the bus answered: real frames are coming in
-      canStartDriver(TWAI_MODE_LISTEN_ONLY);  // drop back; the command re-enters normal mode on the next tick
-      sendState = SEND_IDLE;
+      sendState = SEND_IDLE;                  // the command runs on the next tick (already in normal mode)
       sendStatus("AWAKE");
       return;
     }
@@ -811,7 +816,6 @@ static void canSendStep() {
       }
       buildDashJob();
       dashJob = true;
-      dashRetries = 0;
       sendNext = 0;
       sendNextAt = now;
       sendState = SEND_SENDING;
@@ -841,45 +845,24 @@ static void canSendStep() {
   }
 
   // Did the cluster take it? Its Bn should name the piece after our last one.
-  // If it names one of our pieces instead (one got lost), resend from that piece; if it says nothing, resend it all.
+  // Anything else counts as failed: no resend here, the menu sends the line again shortly
+  // (numbered from the ack we just got, so a wrong guess at the number fixes itself).
   if (sendState == SEND_DASH_ACK) {
     char text[48];
-    int resendFrom = -1;
+    bool ok = false;
     if ((long)(dashLastAckTime - dashAckWaitStart) > 0) {
-      if (dashLastAck == dashWantAck) {
-        snprintf(text, sizeof(text), "ACK %02X ok", dashLastAck);
-      } else {
-        int idx = ((dashLastAck & 0x0F) - dashFirstSeq) & 0x0F;  // which of our pieces it asked for
-        if (idx < sendJob.count) {
-          resendFrom = idx;
-        } else {
-          // It wants a number we didn't use: our numbering was off (guessed, or the head unit moved it on).
-          // Renumber the whole message from the number it asked for.
-          buildDashJob();
-          resendFrom = 0;
-        }
-        snprintf(text, sizeof(text), "ACK %02X, wanted %02X", dashLastAck, dashWantAck);
-      }
+      ok = dashLastAck == dashWantAck;
+      if (ok) snprintf(text, sizeof(text), "ACK %02X ok", dashLastAck);
+      else    snprintf(text, sizeof(text), "ERR ACK %02X, wanted %02X", dashLastAck, dashWantAck);
     } else if (now - dashAckWaitStart > CAN_DASH_ACK_TIMEOUT_MS) {
-      resendFrom = 0;
       snprintf(text, sizeof(text), "ERR no ack (wanted %02X)", dashWantAck);
     } else {
       return;  // still waiting
     }
-    if (resendFrom >= 0 && dashRetries < CAN_DASH_RETRIES) {
-      dashRetries++;
-      char retry[64];
-      snprintf(retry, sizeof(retry), "%s, resending from piece %X", text, (dashFirstSeq + resendFrom) & 0x0F);
-      sendStatus(retry);
-      sendNext = resendFrom;
-      sendNextAt = now;
-      sendState = SEND_SENDING;
-      return;
-    }
     sendStatus(text);
-    if (dashFromMenuRunning) dashMenuResult = (dashLastAck == dashWantAck && resendFrom < 0) ? 1 : -1;
+    if (dashFromMenuRunning) dashMenuResult = ok ? 1 : -1;
     dashJob = false;
-    sendNextAt = now + CAN_DASH_HOLD_MS;  // short: the menu often sends its title and body back to back
+    sendNextAt = now + CAN_SEND_HOLD_MS;
     sendState = SEND_LINGER;
   }
 
@@ -919,11 +902,11 @@ static void canSendStep() {
     twai_get_status_info(&s);
     char text[64];
     // e.g. "DONE ok 4 fail 0 err 0": frames sent, frames that failed, bus errors seen
-    unsigned long failed = sendFailed + s.tx_failed_count;
+    unsigned long txFailed = s.tx_failed_count - txFailedBase;
+    unsigned long failed = sendFailed + txFailed;
     snprintf(text, sizeof(text), "DONE ok %lu fail %lu err %lu",
-             (unsigned long)(sendOk - s.tx_failed_count), failed, (unsigned long)s.bus_error_count);
-    canStartDriver(TWAI_MODE_LISTEN_ONLY);  // back to listening only
-    sendState = SEND_IDLE;
+             (unsigned long)(sendOk - txFailed), failed, (unsigned long)(s.bus_error_count - busErrBase));
+    sendState = SEND_IDLE;  // stays in normal mode (see canPoll for when it goes back to listen-only)
     sendStatus(text);
     dashStatusActive = false;
     dashFromMenuRunning = false;
@@ -946,10 +929,12 @@ void canBegin() {
 
 // (Re)starts the ESP32's CAN controller in a mode:
 //   TWAI_MODE_LISTEN_ONLY = only listens, never touches the bus (the normal state)
-//   TWAI_MODE_NORMAL      = acknowledges frames and can send (only while a send is running)
+//   TWAI_MODE_NORMAL      = acknowledges frames and can send (from the first send until the bus goes quiet)
 static bool canStartDriver(twai_mode_t mode) {
+  canReceiveAll();          // read what's waiting first: the restart would throw it away
   twai_stop();              // fails harmlessly if not running
   twai_driver_uninstall();  // fails harmlessly if not installed
+  normalMode = false;
 
   twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT(
       (gpio_num_t)CAN_TX_PIN, (gpio_num_t)CAN_RX_PIN, mode);
@@ -974,13 +959,14 @@ static bool canStartDriver(twai_mode_t mode) {
     Serial.println("CAN: start FAILED");
     return false;
   }
+  normalMode = mode == TWAI_MODE_NORMAL;
   return true;
 }
 
-void canPoll() {
-  canSendStep();  // send the next queued frame, if any
-
-  // Take every frame that's waiting
+// Takes every frame that's waiting. Also called just before the driver restarts (switching
+// listen-only <-> normal for a send), because a restart throws away frames not yet read,
+// and losing a button press or release frame makes the steering-wheel buttons unreliable.
+static void canReceiveAll() {
   twai_message_t msg;
   while (twai_receive(&msg, 0) == ESP_OK) {
     canFrameCount++;
@@ -994,6 +980,12 @@ void canPoll() {
       Serial.println();
     }
   }
+}
+
+void canPoll() {
+  canReceiveAll();  // read first, so a send that restarts the driver below can't drop anything
+  canSendStep();    // send the next queued frame, if any
+  canReceiveAll();
 
   // Once a second, print stats
   if (millis() - canLastReport >= 1000) {
@@ -1004,6 +996,13 @@ void canPoll() {
                   canFrameCount, (int)s.state, (unsigned long)s.rx_missed_count,
                   (unsigned long)s.bus_error_count, digitalRead(CAN_ERR_PIN));
     canFrameCount = 0;
+
+    // Back to listen-only when the car's bus goes quiet (so we can't keep it awake) or after bus-off
+    // (the controller stopped itself after too many errors; the next send starts it fresh)
+    if (normalMode && sendState == SEND_IDLE && (!car.canDataFresh() || s.state == TWAI_STATE_BUS_OFF)) {
+      canStartDriver(TWAI_MODE_LISTEN_ONLY);
+      Serial.println(s.state == TWAI_STATE_BUS_OFF ? "CAN: bus-off, back to listen-only" : "CAN: bus quiet, back to listen-only");
+    }
   }
 }
 
@@ -1026,12 +1025,11 @@ void canPrepareForSleep() {
   dashStatusActive = false;
   dashFromMenuRunning = false;
   if (dashMenuResult == 0) dashMenuResult = -1;
-  dashSeqKnown = false;
-  dashPage = 0xFF;  // the head unit reopens the channel (A0) after the next wake-up
   sendState = SEND_IDLE;
   sendReqReady = false;
   twai_stop();
   twai_driver_uninstall();
+  normalMode = false;
   gpio_hold_en((gpio_num_t)CAN_STB_PIN);
   gpio_hold_en((gpio_num_t)CAN_EN_PIN);
   gpio_deep_sleep_hold_en();

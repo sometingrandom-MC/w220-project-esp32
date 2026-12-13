@@ -2,6 +2,8 @@
 // ESP32 Configuration
 #define RELAY_PIN 18
 #define BATTERY_VOLTAGE_PIN 3
+#define BATTERY_CAL_SCALE 1.19588    // sensor pin calibration: real = reading x SCALE + OFFSET
+#define BATTERY_CAL_OFFSET -0.838144 // (linear fit of 3 multimeter checks, 12.7-14.0 V real, Dec 13)
 
 // Bluetooth UUID Configuration
 #define BLE_NAME "Mercedes-Benz S430"
@@ -26,6 +28,8 @@
 #define CAN_INTERIOR_LIGHTS_CHARACTERISTIC_UUID "1f6bd9e8-5509-4b5b-86f0-34934fe1bb04" // 1 byte, 0x014: 0x10 front, 0x20 rear, 0x40 reading lamp, 0x01 auto off; 0xFF = no data yet
 #define CAN_AIRMATIC_CHARACTERISTIC_UUID "75d79aa5-caa2-445f-842a-a2c3e4f45b85" // 2 bytes [damping 0 comfort / 1 sport 1 / 2 sport 2, level raw]; 0xFF = unknown
 #define CAN_COOLANT_CHARACTERISTIC_UUID "92fdb4dc-d4f5-44f4-8232-35739390345a" // 1 byte signed, C (probably coolant, 0x002 byte 4 - 40); -128 = no data
+#define CAN_SPEED_CHARACTERISTIC_UUID "4a003285-4515-4da8-8b9d-33e366381c3c" // 4 bytes, float, km/h (0x002 bytes 0-1 / 16; no sign, reversing reads positive)
+#define CAN_GEAR_CHARACTERISTIC_UUID "67931a5a-0b2f-4338-ae06-22f5f5893336" // 1 byte, ASCII gear lever position: 'P', 'R', 'N', 'D', '?' = unknown
 #define CAN_DASH_TEXT_CHARACTERISTIC_UUID "c188bfa9-4d8a-431d-aae0-73c18a5a10cf" // write "62/110100000000/HELLO" (address / format bytes hex / text, \xx = raw byte) to put text on the dash; read/notify gives the result ("ACK B3 ok", "ERR ...")
 #define CAN_SNIFF_FRAMES_CHARACTERISTIC_UUID "a8cbff13-e4d6-4a82-9842-91c1e78b784d"
 
@@ -42,10 +46,10 @@
 
 // CAN Configuration
 #define CAN_WRITE_ENABLED true // master switch for sending: false = the board can never transmit
-#define CAN_SEND_ALLOWED_IDS {0x210, 0x211} // only these IDs may be sent (seat switches: heat + movement)
+#define CAN_SEND_ALLOWED_IDS {0x210, 0x211, 0x041} // only these IDs may be sent (seat switches: heat + movement; 0x041 window open/close, testing)
 #define CAN_SEND_MAX_FRAMES 75     // most frames in one send request (75 x 40 ms = 3 s, the longest a seat can be moved at once)
 #define CAN_SEND_GAP_MS 40         // time between frames (the real seat button uses 40 ms)
-#define CAN_SEND_HOLD_MS 1000      // stay in normal mode this long after the last frame, then back to listen-only
+#define CAN_SEND_HOLD_MS 100       // short pause after every send before the next one may start
 #define CAN_SEND_MIN_GAP_MS 1000   // shortest time between two send requests
 #define CAN_HOLD_TIMEOUT_MS 400    // press-and-hold: stop if the app hasn't written for this long (it should write every 100 ms)
 #define CAN_HOLD_MAX_MS 10000      // press-and-hold: stop after this long even if still held
@@ -58,8 +62,6 @@
 #define CAN_DASH_QUIET_MS 400      // only send dash text if the head unit sent no text piece for this long
 #define CAN_DASH_WAIT_MS 3000      // give up if the head unit never goes quiet within this long
 #define CAN_DASH_ACK_TIMEOUT_MS 500 // the cluster acks within ~60 ms; no ack after this = it didn't take it
-#define CAN_DASH_RETRIES 2         // resend a dash message this many times if a piece got lost
-#define CAN_DASH_HOLD_MS 100       // after a dash message, back to listen-only this soon (so title + body go out quickly)
 #define CAN_DASH_TEST_HOLD_MS 30000 // after a test text (dash text characteristic), the menu waits this long before drawing again
 #define CAN_WAKE_ENABLED true      // let a command wake a sleeping bus itself, instead of refusing
 #define CAN_WAKE_ID 0x7FF          // unused, lowest-priority ID sent to wake the bus; no module acts on it
@@ -68,12 +70,11 @@
 // Dash menu (our pages on the dash's nav page, dash_menu.cpp)
 #define DASH_MENU_ENABLED true
 #define DASH_MENU_MIN_UPDATE_MS 2000     // value changes (voltage...) are written at most this often
-#define DASH_MENU_HIDDEN_UPDATE_MS 10000 // ...and this often while the dash shows another page
+#define DASH_MENU_SPEED_UPDATE_MS 500    // ...except on the speed and RPM pages
 #define DASH_MENU_REFRESH_MS 30000       // rewrite everything this often, in case a message got lost
 #define DASH_MENU_RETRY_MS 500          // a write the cluster didn't ack is tried again after this long
 #define DASH_MENU_HOLD_MS 700           // holding up/down this long runs the page's action instead of flipping the page
 #define DASH_MENU_HOLD_MAX_MS 10000      // a button "held" longer than this is treated as let go (a lost release frame)
-#define DASH_MENU_POPUP_MS 3000          // after answer/hang up/voice, redraw this long later (the popup may wipe the page)
 #define DASH_MENU_DEBUG true            // true = every menu write's progress goes to the dash text characteristic (not just errors)
 #define DASH_MENU_RESULT_MS 4000         // after answer on a button page: show SENT / BUSY / ERROR on the top right this long
 #define CAN_TX_PIN 6

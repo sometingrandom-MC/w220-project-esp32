@@ -43,10 +43,9 @@ const char *canDashText(const char *text);
 void canSetDashStatusHandler(void (*handler)(const char *text));
 
 // For the dash menu (dash_menu.cpp):
-bool canDashReady();  // a write can be queued now (bus awake, numbering known, nothing else sending, no test text showing)
+bool canDashReady();  // a write can be queued now (bus awake, nothing else sending, no test text showing)
 bool canDashWrite(uint8_t addr, const uint8_t *prefix, int prefixLen, const char *text);  // false = not ready
 int canDashWriteResult();  // the last canDashWrite: 0 = still going, 1 = the cluster acked it, -1 = failed
-uint8_t canDashPage();  // page the dash shows: 01 audio, 03 nav, 05 other, 0xFF unknown (only known after a button press)
 // Steering-wheel buttons pressed since the last call (WHEEL_* bits), and the page they were pressed on
 #define WHEEL_UP      0x04
 #define WHEEL_DOWN    0x08

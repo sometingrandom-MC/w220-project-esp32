@@ -164,6 +164,8 @@ BLECharacteristic *pCanLightsChar;
 BLECharacteristic *pCanInteriorLightsChar;
 BLECharacteristic *pCanAirmaticChar;
 BLECharacteristic *pCanCoolantChar;
+BLECharacteristic *pCanSpeedChar;
+BLECharacteristic *pCanGearChar;
 BLECharacteristic *pCanDashTextChar;
 BLEServer *pServer;
 
@@ -265,6 +267,14 @@ void setup() {
   );
   pCanCoolantChar = pService->createCharacteristic(
       CAN_COOLANT_CHARACTERISTIC_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
+  );
+  pCanSpeedChar = pService->createCharacteristic(
+      CAN_SPEED_CHARACTERISTIC_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
+  );
+  pCanGearChar = pService->createCharacteristic(
+      CAN_GEAR_CHARACTERISTIC_UUID,
       BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
   );
   pCanSniffFilterChar = pService->createCharacteristic(
@@ -381,6 +391,14 @@ void bleUpdateStates() {
     //Sends coolant temperature (1 byte signed, C; -128 = no data)
     pCanCoolantChar->setValue((uint8_t*)&car.coolantTemp, 1);
     pCanCoolantChar->notify();
+
+    //Sends speed (4 bytes, float, km/h)
+    pCanSpeedChar->setValue((uint8_t*)&car.speedKmh, sizeof(car.speedKmh));
+    pCanSpeedChar->notify();
+
+    //Sends gear lever position (1 byte, 'P' / 'R' / 'N' / 'D' / '?')
+    pCanGearChar->setValue((uint8_t*)&car.gear, 1);
+    pCanGearChar->notify();
 }
 
 void loop() {
@@ -422,13 +440,17 @@ void loop() {
   if (currentTime - lastReadTime >= interval) {
     lastReadTime = currentTime;
 
-    // Sends battery voltage on interval
-    float currentVoltage = car.getBatteryVoltage();
+    // Sends the board's own voltage reading (the sensor pin) on interval
+    float pinVoltage = car.getBatteryVoltage();
 
     if (deviceConnected) {
-        pVoltageChar->setValue((uint8_t*)&currentVoltage, sizeof(currentVoltage));
+        pVoltageChar->setValue((uint8_t*)&pinVoltage, sizeof(pinVoltage));
         pVoltageChar->notify();
     }
+
+    // Voltage for the decisions below: the car's own reading on CAN while the bus is awake,
+    // the sensor pin while it sleeps (the pin reads low, so CAN is preferred)
+    float currentVoltage = (car.canDataFresh() && car.canBatteryVoltage > 0) ? car.canBatteryVoltage : pinVoltage;
 
     // Automatic inverter state control based on battery voltage and automatic mode state
     if (currentVoltage < INVERTER_OFF_THRESHOLD && car.getAutomaticState()) {

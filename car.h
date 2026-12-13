@@ -48,6 +48,8 @@ class Car {
     float canBatteryVoltage = 0;
     int rpm = 0;
     bool engineRunning = false;
+    float speedKmh = 0;             // CAN 0x002 bytes 0-1 / 16 (no sign: reversing reads positive too)
+    char gear = '?';               // lever position, CAN 0x003 byte 1: 'P', 'R', 'N', 'D', '?' = unknown
     bool driverDoorOpen = false;
     uint8_t doors = 0;  // DOOR_* bits, 1 = open
     uint8_t locks = 0xFF;  // CAN 0x007 byte 2: DOOR_* bits 0x01-0x10, 1 = unlocked; 0x80 = locks moving; 0xFF = not seen yet
@@ -111,12 +113,16 @@ class Car {
       uint32_t pinMillivolts = analogReadMilliVolts(_batteryAdcInput);
 
       // The divider cuts the battery voltage by 5, so multiply back up
-      float voltage = pinMillivolts / 1000.0 * 5;
+      float rawVoltage = pinMillivolts / 1000.0 * 5;
+      // Then correct it with the calibration line (config.h): the raw value reads low
+      float voltage = rawVoltage * BATTERY_CAL_SCALE + BATTERY_CAL_OFFSET;
 
       //Prints data to serial for debugging
       Serial.print("Battery Input -> Pin: ");
       Serial.print(pinMillivolts);
-      Serial.print(" mV | Voltage: ");
+      Serial.print(" mV | Raw: ");
+      Serial.print(rawVoltage);
+      Serial.print(" V | Voltage: ");
       Serial.println(voltage);
 
       return voltage;
