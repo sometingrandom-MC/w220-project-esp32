@@ -23,10 +23,17 @@ void canSetSendStatusHandler(void (*handler)(const char *text));  // gets "DONE 
 // Repeat every ~100 ms while held; the seat stops if calls stop for CAN_HOLD_TIMEOUT_MS.
 const char *canSeatMove(uint8_t seat, uint8_t dir);
 
-// Press-and-hold windows, like turning the key in the driver's door lock (0x041, works with the car off).
-// window 0 = driver, 1 = passenger, 2 = rear (0x40), 3 = rear (0x80), 4 = all four; dir 0 = stop, 1 = down, 2 = up.
-// Same rules as canSeatMove: repeat every ~100 ms while held; a seat and a window can't move at the same time.
+// Automatic windows, the same for the app and the dash menu. window 0 = driver, 1 = passenger, 2 = rear (0x40),
+// 3 = rear (0x80), 4 = all four. dir 1 = down, 2 = up (key in: the climate's close-all, which saves the positions),
+// 3 = restore (the climate reopens all windows to where the last close-all found them), 4 = stop, 0 = ignored
+// (the app's button release). A move runs by itself until the windows stop; repeating the same write doesn't restart it.
+// Key out = 0x042 + 0x041 (like the key's infrared), key in = 0x250 (like the climate). Not at the same time as a seat.
 const char *canWindowMove(uint8_t window, uint8_t dir);
+bool canWindowBusy();  // an automatic window move is running
+#define WINDOW_DRIVER    0x10
+#define WINDOW_PASSENGER 0x20
+#define WINDOW_REAR_A    0x40  // 0x172
+#define WINDOW_REAR_B    0x80  // 0x173
 
 // A short press of one button on the 0x006 switch panel (a copy of the live 0x006 with that button's bit changed)
 enum PanelButton {
@@ -36,6 +43,7 @@ enum PanelButton {
 };
 const char *canPanelButton(uint8_t button);
 const char *canLockDoors(bool lock);  // = canPanelButton(PANEL_LOCK / PANEL_UNLOCK)
+const char *canKeyLock(bool lock);    // like the key in the driver's door lock (0x041): also arms / disarms the alarm
 
 // Flash the turn signals 1-3 times (0x005, the lock module's confirmation flash). Not while the engine runs.
 const char *canFlashSignals(uint8_t count);

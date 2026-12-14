@@ -49,9 +49,11 @@ class Car {
     int rpm = 0;
     bool engineRunning = false;
     float speedKmh = 0;             // CAN 0x002 bytes 0-1 / 16 (no sign: reversing reads positive too)
+    uint8_t windowOpen[4] = {0xFF, 0xFF, 0xFF, 0xFF};  // % open: driver (0x010), passenger (0x011), rear 0x172, rear 0x173; 0xFF = no data yet
     char gear = '?';               // lever position, CAN 0x003 byte 1: 'P', 'R', 'N', 'D', '?' = unknown
     bool driverDoorOpen = false;
     uint8_t doors = 0;  // DOOR_* bits, 1 = open
+    bool alarmArmed = true;  // CAN 0x00A bytes 5-6: 00 00 = off, 02 80 = armed, 06 A0 = armed + asleep (assumed armed until seen)
     uint8_t locks = 0xFF;  // CAN 0x007 byte 2: DOOR_* bits 0x01-0x10, 1 = unlocked; 0x80 = locks moving; 0xFF = not seen yet
     uint8_t lightSwitch = 0xFF;     // CAN 0x028 byte 0: LIGHT_* bits; 0xFF = not seen yet
     uint8_t interiorLights = 0xFF;  // CAN 0x014 byte 0 & INTERIOR_* bits; 0xFF = not seen yet

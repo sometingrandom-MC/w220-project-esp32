@@ -146,6 +146,11 @@ class CanLockCommandCallbacks: public BLECharacteristicCallbacks {
       const char *status;
       if (cmd == 10) status = canFlashSignals(1);
       else if (cmd == 11) status = canFlashSignals(3);
+      else if (cmd == 12) status = canKeyLock(true);   // like the key: lock + arm the alarm
+      else if (cmd == 13) {  // unlock: the key's unlock (disarms, flashes) only if the alarm is armed or unknown, else the quiet interior unlock
+        bool armed = car.alarmArmed || !car.canDataFresh();
+        status = armed ? canKeyLock(false) : canPanelButton(PANEL_UNLOCK);
+      }
       else status = canPanelButton(cmd);
       Serial.printf("Panel button %u: %s\n", cmd, status);
       if (status[0] == 'E') bleSendCanSendStatus(status);  // errors on the send characteristic, like the rest
@@ -177,6 +182,7 @@ BLECharacteristic *pCanAirmaticChar;
 BLECharacteristic *pCanCoolantChar;
 BLECharacteristic *pCanSpeedChar;
 BLECharacteristic *pCanGearChar;
+BLECharacteristic *pCanWindowsChar;
 BLECharacteristic *pCanDashTextChar;
 BLEServer *pServer;
 
@@ -286,6 +292,10 @@ void setup() {
   );
   pCanGearChar = pService->createCharacteristic(
       CAN_GEAR_CHARACTERISTIC_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
+  );
+  pCanWindowsChar = pService->createCharacteristic(
+      CAN_WINDOWS_CHARACTERISTIC_UUID,
       BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
   );
   pCanSniffFilterChar = pService->createCharacteristic(
@@ -415,6 +425,10 @@ void bleUpdateStates() {
     //Sends gear lever position (1 byte, 'P' / 'R' / 'N' / 'D' / '?')
     pCanGearChar->setValue((uint8_t*)&car.gear, 1);
     pCanGearChar->notify();
+
+    //Sends window positions (4 bytes, % open: driver, passenger, rear 0x172, rear 0x173; 0xFF = no data yet)
+    pCanWindowsChar->setValue(car.windowOpen, 4);
+    pCanWindowsChar->notify();
 }
 
 void loop() {

@@ -177,6 +177,19 @@ static void decodeFrame(const twai_message_t &msg) {
       }
       break;
 
+    case 0x010:  // Window positions: byte 1 low digit + byte 2 = 0 (closed) .. ~800 front / ~880 rear (fully down)
+    case 0x011:
+    case 0x172:
+    case 0x173:
+      if (len >= 3) {
+        int w = msg.identifier == 0x010 ? 0 : msg.identifier == 0x011 ? 1 : msg.identifier == 0x172 ? 2 : 3;
+        int pos = ((d[1] & 0x0F) << 8) | d[2];
+        if (pos >= 0xF00) pos = 0;                             // closed reads a hair below 0 (FFE, FFC)
+        int pct = pos * 100 / (w < 2 ? 800 : 880);
+        car.windowOpen[w] = pct > 100 ? 100 : pct;
+      }
+      break;
+
     case 0x00E:  // Hood: byte 0 bit 0x80 = open (found by sniffing, closing not seen yet)
       if (len >= 1) {
         if (d[0] & 0x80) car.doors |= DOOR_HOOD;
@@ -190,6 +203,10 @@ static void decodeFrame(const twai_message_t &msg) {
       last006Len = len > 8 ? 8 : len;
       memcpy(last006, d, last006Len);
       last006Time = millis();
+      break;
+
+    case 0x00A:  // Alarm: bytes 5-6 = 00 00 off, 02 80 armed (locked from outside), 06 A0 armed + bus going to sleep
+      if (len >= 7) car.alarmArmed = (d[5] | d[6]) != 0;
       break;
 
     case 0x007:  // Central locking status: byte 2 = DOOR_* bits, 1 = unlocked; 0x80 = locks moving
@@ -454,18 +471,57 @@ const char *canSeatMove(uint8_t seat, uint8_t dir) {
   return dir == 0 ? "STOP" : "OK";
 }
 
-// Called from the BLE task, see can_bus.h. 0x041 byte 0 = direction bit (01 down, 02 up) + one bit per window.
+// Window moves, for the app and the dash menu alike (see can_bus.h). Every move is automatic: the board keeps
+// "holding the button" until no window position has changed for 1.5 s (they're at the end), or the hold time limit.
+// Commands, same layout (08 active, 04 up, + one bit per window: 10 driver, 20 passenger, 40 / 80 rears):
+//   key out: 0x042 + 0x041 (key's infrared at the passenger / driver handle): 08 down / 0C up.
+//            A door ignores the one it sends itself, so both go out: driver's door obeys 0x042, passenger's 0x041.
+//   key in:  0x250 (climate panel): 08 down (plain), 0D up (the climate's close-all, which also saves the positions),
+//            F9 = reopen all to the positions the last close-all saved.
+static bool winJob = false;
+static unsigned long winJobStart = 0, winJobLastMove = 0;
+static uint8_t winJobPos[4];
+
 const char *canWindowMove(uint8_t window, uint8_t dir) {
   if (!CAN_WRITE_ENABLED) return "ERR sending disabled (CAN_WRITE_ENABLED)";
   static const uint8_t windowBits[] = {0x10, 0x20, 0x40, 0x80, 0xF0};
   if (window > 4) return "ERR window must be 0-4";
-  if (dir > 2) return "ERR dir must be 0, 1 or 2";
+  if (dir > 4) return "ERR dir must be 0-4";
+  if (dir == 0) return "OK";  // the app's button release: the move carries on by itself (stop = 4)
   portENTER_CRITICAL(&holdLock);
-  holdReqId = 0x041;
-  holdReqBits = dir == 0 ? 0 : (windowBits[window] | dir);
+  if (dir == 4) {
+    if (winJob) { winJob = false; holdReqBits = 0; holdReqTime = millis(); }
+    portEXIT_CRITICAL(&holdLock);
+    return "STOP";
+  }
+  bool keyIn = car.keyInserted;
+  uint32_t id = (keyIn || dir == 3) ? 0x250 : 0x042;
+  uint8_t bits = dir == 3 ? 0xF9 : (windowBits[window] | 0x08 | (dir == 2 ? (keyIn ? 0x05 : 0x04) : 0x00));
+  if (!(winJob && holdReqId == id && holdReqBits == bits)) {  // the app repeats its write while held: don't restart
+    winJob = true;
+    winJobStart = winJobLastMove = millis();
+    memcpy(winJobPos, car.windowOpen, 4);
+    holdReqId = id;
+    holdReqBits = bits;
+  }
   holdReqTime = millis();
   portEXIT_CRITICAL(&holdLock);
-  return dir == 0 ? "STOP" : "OK";
+  return "OK";
+}
+
+bool canWindowBusy() { return winJob; }
+
+// CAN task: keeps a window move "held" until the windows stop
+static void windowJobStep(unsigned long now) {
+  if (!winJob) return;
+  if (memcmp(winJobPos, car.windowOpen, 4) != 0) { memcpy(winJobPos, car.windowOpen, 4); winJobLastMove = now; }
+  bool done = (now - winJobStart > 1500 && now - winJobLastMove > 1500) || now - winJobStart > CAN_HOLD_MAX_MS - 500;
+  portENTER_CRITICAL(&holdLock);
+  if (!winJob) {}                                                          // stopped meanwhile
+  else if (holdReqId != 0x250 && holdReqId != 0x042) winJob = false;       // a seat move (or a disconnect's stop) took over
+  else if (done) { winJob = false; holdReqBits = 0; holdReqTime = now; }
+  else holdReqTime = now;                                                  // keep "holding the button"
+  portEXIT_CRITICAL(&holdLock);
 }
 
 // singleShot = try once (button frames, which are sent several times anyway);
@@ -529,6 +585,25 @@ static void buildFlashJob(uint8_t count) {
 }
 
 const char *canLockDoors(bool lock) { return canPanelButton(lock ? PANEL_LOCK : PANEL_UNLOCK); }
+
+// Like a quick turn of the key in the driver's door lock: 0x041 = 02 (lock) / 01 (unlock) for 200 ms, then 00.
+// The real key arms / disarms the alarm this way (unlike the interior button). Short on purpose:
+// held past ~0.8 s, the key also starts closing / opening the windows.
+const char *canKeyLock(bool lock) {
+  if (!CAN_WRITE_ENABLED) return "ERR sending disabled (CAN_WRITE_ENABLED)";
+  if (sendReqReady || sendState != SEND_IDLE) return "ERR busy";
+  static SendRequest r;
+  r.id = 0x041;
+  r.count = 6;
+  for (int i = 0; i < r.count; i++) {
+    r.len[i] = 1;
+    r.data[i][0] = i < 5 ? (lock ? 0x02 : 0x01) : 0x00;
+    r.gapMs[i] = CAN_SEND_GAP_MS;
+  }
+  sendReq = r;
+  sendReqReady = true;
+  return "QUEUED";
+}
 
 // Called from the BLE task: "62/110100000000/HELLO" = address / format bytes (hex, may be empty) / text.
 // \xx in the text = one raw byte in hex (e.g. \B0), for trying special characters.
@@ -658,6 +733,8 @@ static bool enterNormalMode() {
 static void canSendStep() {
   if (!CAN_WRITE_ENABLED) return;
   unsigned long now = millis();
+
+  windowJobStep(now);
 
   // What the app wants right now
   portENTER_CRITICAL(&holdLock);
@@ -892,8 +969,9 @@ static void canSendStep() {
       releaseNext = 0;
       sendState = SEND_RELEASING;
     } else if ((long)(now - sendNextAt) >= 0) {
-      if (holdId == 0x041) {  // window: just the bits, no toggle
+      if (holdId == 0x042 || holdId == 0x250) {  // window: just the bits, no toggle
         sendFrame(holdId, &holdBits, 1);
+        if (holdId == 0x042) sendFrame(0x041, &holdBits, 1);  // key out: 0x042 for the driver's door, 0x041 for the passenger door
       } else {
         uint8_t d[3] = {(uint8_t)(holdToggle | holdBits), 0x00, 0x00};
         sendFrame(holdId, d, 3);
@@ -905,8 +983,9 @@ static void canSendStep() {
 
   // "Button released": two frames with no direction bits, like the real switch (seat: 80 00 00, 00 00 00; window: 00, 00)
   if (sendState == SEND_RELEASING && (long)(now - sendNextAt) >= 0) {
-    uint8_t d[3] = {(uint8_t)(releaseNext == 0 && holdId != 0x041 ? 0x80 : 0x00), 0x00, 0x00};
-    sendFrame(holdId, d, holdId == 0x041 ? 1 : 3);
+    uint8_t d[3] = {(uint8_t)(releaseNext == 0 && holdId != 0x042 && holdId != 0x250 ? 0x80 : 0x00), 0x00, 0x00};
+    sendFrame(holdId, d, (holdId == 0x042 || holdId == 0x250) ? 1 : 3);
+    if (holdId == 0x042) sendFrame(0x041, d, 1);
     sendNextAt = now + CAN_SEND_GAP_MS;
     if (++releaseNext >= 2) {
       sendNextAt = now + CAN_SEND_HOLD_MS;

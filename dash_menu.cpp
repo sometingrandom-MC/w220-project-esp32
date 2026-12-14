@@ -11,9 +11,24 @@
 // To add a page: add it to the enum, give it a case in buildPage (and in pageAction if it does something).
 // ===================================================================
 
-enum MenuPage { PAGE_SPEED, PAGE_RPM, PAGE_COOLANT, PAGE_BATTERY, PAGE_INVERTER, PAGE_SUNSHADE, PAGE_HEADRESTS, PAGE_COUNT };
+enum MenuPage { PAGE_SPEED, PAGE_RPM, PAGE_COOLANT, PAGE_BATTERY, PAGE_INVERTER, PAGE_WINDOWS, PAGE_SUNSHADE, PAGE_HEADRESTS };
 
-static int page = PAGE_SPEED;
+// The order the pages come in when you tap down (up goes backwards). Move a line to reorder, delete one to hide
+// that page. The first one is where the menu starts and where hang up goes back to.
+static const MenuPage pageOrder[] = {
+  PAGE_SPEED,
+  PAGE_WINDOWS,
+  PAGE_SUNSHADE,
+  PAGE_BATTERY,
+  PAGE_INVERTER,
+  PAGE_HEADRESTS,
+  PAGE_RPM,
+  PAGE_COOLANT,
+};
+static const int PAGE_COUNT = sizeof(pageOrder) / sizeof(pageOrder[0]);
+static int pageSlot = 0;  // where we are in pageOrder
+
+static int page = pageOrder[0];  // the page showing
 static int sunshadeLast = 0;             // last sunshade command we sent: 0 none, 1 up, 2 down (its real position isn't on the bus)
 static uint8_t holdButton = 0;           // up or down pressed on the nav page, waiting to see if it's a tap or a hold
 static unsigned long holdStart = 0;
@@ -122,6 +137,16 @@ static void buildPage(char *title, char *body) {
       makeTitle(title, "INVERTER", car.getAutomaticState() ? "AUTO" : "MANUAL");
       makeBody(body, car.getInverterState() ? "ON" : "OFF");
       break;
+    case PAGE_WINDOWS: {  // hold up = auto close all, hold down = auto open all, voice = reopen to where they were
+      makeTitle(title, "WINDOWS", canWindowBusy() ? "MOVING" : "HOLD UP/DN");
+      int most = -1;  // the most-open window, % (-1 = no data yet)
+      for (int i = 0; i < 4; i++) if (car.windowOpen[i] != 0xFF && car.windowOpen[i] > most) most = car.windowOpen[i];
+      if (most < 0) snprintf(value, sizeof(value), "--");
+      else if (most == 0) snprintf(value, sizeof(value), "CLOSED");
+      else snprintf(value, sizeof(value), "%d%%", most);
+      makeBody(body, value);
+      break;
+    }
     case PAGE_SUNSHADE: {  // hold up = raise, hold down = lower
       bool showResult = (long)(millis() - actionResultUntil) < 0;
       makeTitle(title, "SUNSHADE", showResult ? actionResult : "HOLD UP/DN");
@@ -178,6 +203,9 @@ static void pageAction(uint8_t button) {
       showActionResult(status);
       break;
     }
+    case PAGE_WINDOWS:  // hold up = close all, hold down = open all; both run by themselves, like the app's buttons
+      canWindowMove(4, button == WHEEL_UP ? 2 : 1);
+      break;
     case PAGE_HEADRESTS:
       showActionResult(canPanelButton(PANEL_HEADRESTS));
       break;
@@ -196,14 +224,19 @@ static void handleButtons() {
     urgent = true;
     return;
   }
+  if (page == PAGE_WINDOWS) {
+    if (canWindowBusy()) { canWindowMove(4, 4); holdButton = 0; return; }  // any button stops a window move
+    if (presses & WHEEL_VOICE) canWindowMove(4, 3);                        // restore, like the app's dir 3
+  }
   // Up/down: decided on release (tap = flip page) or after DASH_MENU_HOLD_MS (hold = the page's action), in checkHold
   if (presses & (WHEEL_UP | WHEEL_DOWN)) {
     holdButton = (presses & WHEEL_UP) ? WHEEL_UP : WHEEL_DOWN;
     holdStart = millis();
     holdFired = false;
   }
-  if (presses & WHEEL_HANG_UP) { page = 0; urgent = true; }
+  if (presses & WHEEL_HANG_UP) { pageSlot = 0; page = pageOrder[0]; urgent = true; }
 }
+
 
 // Follows a held up/down button: a hold runs the page's action once, a tap flips the page when let go
 static void checkHold() {
@@ -218,9 +251,11 @@ static void checkHold() {
     }
     return;
   }
+
   if (!holdFired) {  // let go before the hold time: a tap
-    if (holdButton == WHEEL_UP) page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
-    else                        page = (page + 1) % PAGE_COUNT;
+    if (holdButton == WHEEL_UP) pageSlot = (pageSlot + PAGE_COUNT - 1) % PAGE_COUNT;
+    else                        pageSlot = (pageSlot + 1) % PAGE_COUNT;
+    page = pageOrder[pageSlot];
     urgent = true;
   }
   holdButton = 0;

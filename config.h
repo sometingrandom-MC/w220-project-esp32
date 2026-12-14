@@ -23,13 +23,14 @@
 #define CAN_SNIFF_FILTER_CHARACTERISTIC_UUID "388a04a5-edf3-4c7e-b44e-f242503e66d3"
 #define CAN_SEND_CHARACTERISTIC_UUID "6d8085d1-e6eb-46ea-b089-692921cc526c" // write "210#800020,000020,800020,000000" or "210#810000/010000*12,800000,000000"; read/notify gives the result
 #define CAN_SEAT_MOVE_CHARACTERISTIC_UUID "713eb030-29d1-4252-a6fe-a7a1d8fe55f9" // write 2 bytes [seat 0 driver / 1 passenger, dir 0 stop / 1 forward / 2 backward] every 100 ms while held
-#define CAN_WINDOW_MOVE_CHARACTERISTIC_UUID "729cbc1b-0c13-4dbc-8bf8-7a87f893234a" // write 2 bytes [window 0 driver / 1 passenger / 2 rear / 3 other rear / 4 all, dir 0 stop / 1 down / 2 up] every 100 ms while held
-#define CAN_LOCK_COMMAND_CHARACTERISTIC_UUID "460a23e8-f522-4dc6-a2f8-73d575f7ce0e" // write 1 byte, a button on the 0x006 panel: 1 lock, 2 unlock, 3 sunshade up, 4 sunshade down, 5 rear headrests, 6 Airmatic raise, 7 Airmatic lower, 8 damping firmer, 9 damping softer; 10 flash turn signals once, 11 flash 3 times
+#define CAN_WINDOW_MOVE_CHARACTERISTIC_UUID "729cbc1b-0c13-4dbc-8bf8-7a87f893234a" // write 2 bytes [window 0 driver / 1 passenger / 2 rear / 3 other rear / 4 all, dir 1 down / 2 up / 3 restore / 4 stop; 0 ignored]: automatic, runs until the windows stop
+#define CAN_LOCK_COMMAND_CHARACTERISTIC_UUID "460a23e8-f522-4dc6-a2f8-73d575f7ce0e" // write 1 byte, a button on the 0x006 panel: 1 lock, 2 unlock, 3 sunshade up, 4 sunshade down, 5 rear headrests, 6 Airmatic raise, 7 Airmatic lower, 8 damping firmer, 9 damping softer; 10 flash turn signals once, 11 flash 3 times; 12 key lock (arms the alarm), 13 unlock (key unlock if the alarm is armed or unknown, else the interior unlock)
 #define CAN_LIGHTS_CHARACTERISTIC_UUID "091fae6f-0690-4ad3-9aae-911102b05652" // 1 byte, light switch 0x028: 0x04 side lamps, 0x08 low beam, 0x10 front fog, 0x20 rear fog; 0xFF = no data yet
 #define CAN_INTERIOR_LIGHTS_CHARACTERISTIC_UUID "1f6bd9e8-5509-4b5b-86f0-34934fe1bb04" // 1 byte, 0x014: 0x10 front, 0x20 rear, 0x40 reading lamp, 0x01 auto off; 0xFF = no data yet
 #define CAN_AIRMATIC_CHARACTERISTIC_UUID "75d79aa5-caa2-445f-842a-a2c3e4f45b85" // 2 bytes [damping 0 comfort / 1 sport 1 / 2 sport 2, level raw]; 0xFF = unknown
 #define CAN_COOLANT_CHARACTERISTIC_UUID "92fdb4dc-d4f5-44f4-8232-35739390345a" // 1 byte signed, C (probably coolant, 0x002 byte 4 - 40); -128 = no data
 #define CAN_SPEED_CHARACTERISTIC_UUID "4a003285-4515-4da8-8b9d-33e366381c3c" // 4 bytes, float, km/h (0x002 bytes 0-1 / 16; no sign, reversing reads positive)
+#define CAN_WINDOWS_CHARACTERISTIC_UUID "b6c9cced-27f6-42d4-9431-9412449fc8de" // 4 bytes, % open: [driver, passenger, rear 0x172, rear 0x173]; 0xFF = no data yet
 #define CAN_GEAR_CHARACTERISTIC_UUID "67931a5a-0b2f-4338-ae06-22f5f5893336" // 1 byte, ASCII gear lever position: 'P', 'R', 'N', 'D', '?' = unknown
 #define CAN_DASH_TEXT_CHARACTERISTIC_UUID "c188bfa9-4d8a-431d-aae0-73c18a5a10cf" // write "62/110100000000/HELLO" (address / format bytes hex / text, \xx = raw byte) to put text on the dash; read/notify gives the result ("ACK B3 ok", "ERR ...")
 #define CAN_SNIFF_FRAMES_CHARACTERISTIC_UUID "a8cbff13-e4d6-4a82-9842-91c1e78b784d"
@@ -47,7 +48,7 @@
 
 // CAN Configuration
 #define CAN_WRITE_ENABLED true // master switch for sending: false = the board can never transmit
-#define CAN_SEND_ALLOWED_IDS {0x210, 0x211, 0x041} // only these IDs may be sent (seat switches: heat + movement; 0x041 window open/close, testing)
+#define CAN_SEND_ALLOWED_IDS {0x210, 0x211, 0x042, 0x250} // only these IDs may be sent (seat switches: heat + movement; 0x042 window open/close; 0x250 climate window close, testing)
 #define CAN_SEND_MAX_FRAMES 75     // most frames in one send request (75 x 40 ms = 3 s, the longest a seat can be moved at once)
 #define CAN_SEND_GAP_MS 40         // time between frames (the real seat button uses 40 ms)
 #define CAN_SEND_HOLD_MS 100       // short pause after every send before the next one may start
